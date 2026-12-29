@@ -881,19 +881,21 @@ mod tests {
 
     #[tokio::test]
     async fn the_ledger_round_trips_and_a_restart_reloads_it() {
+        // flush() prunes by the real clock, so these jobs are recorded in the current bucket.
+        let t = bucket_start(now_ms());
         let dir = temp_dir("reload");
-        let a = Arc::new(Activity::open_at(dir.join(FILE), T));
-        a.record_at("m", "chat", chat(5.0), T + 1);
-        a.record_at("m", "chat", Outcome::Failed, T + 2);
-        a.record_at("m", "chat", Outcome::Cancelled, T + 3);
-        a.record_at("m", "chat", Outcome::Rejected, T + 3);
+        let a = Arc::new(Activity::open_at(dir.join(FILE), t));
+        a.record_at("m", "chat", chat(5.0), t + 1);
+        a.record_at("m", "chat", Outcome::Failed, t + 2);
+        a.record_at("m", "chat", Outcome::Cancelled, t + 3);
+        a.record_at("m", "chat", Outcome::Rejected, t + 3);
         a.record_at(
             "s",
             "speech_synthesis",
             Outcome::Succeeded(Some(vec![("audio_seconds", 1.25)])),
-            T + 4,
+            t + 4,
         );
-        a.record_at("s", "speech_synthesis", Outcome::Succeeded(None), T + 5);
+        a.record_at("s", "speech_synthesis", Outcome::Succeeded(None), t + 5);
         assert!(a.flush(true).await.unwrap());
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(dir.join(FILE))
@@ -901,9 +903,9 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
-        let before = a.query_at(T, T + BUCKET_MS, T + 10);
-        let b = Activity::open_at(dir.join(FILE), T + 20);
-        let after = b.query_at(T, T + BUCKET_MS, T + 30);
+        let before = a.query_at(t, t + BUCKET_MS, t + 10);
+        let b = Activity::open_at(dir.join(FILE), t + 20);
+        let after = b.query_at(t, t + BUCKET_MS, t + 30);
         assert_eq!(before["buckets"], after["buckets"]);
         assert_eq!(
             after["buckets"][0]["units"],
@@ -921,7 +923,16 @@ mod tests {
         // The earlier process's span, then this one's.
         let coverage = after["coverage"].as_array().unwrap();
         assert_eq!(coverage.len(), 2);
-        assert_eq!(coverage[1]["start_unix_ms"], T + 20);
+        assert_eq!(coverage[1]["start_unix_ms"], t + 20);
+        // A restart after 35 days still reloads the bucket; one bucket later it is too old.
+        let reloaded_at = |now| {
+            Activity::open_at(dir.join(FILE), now).query_at(t, t + BUCKET_MS, now)["buckets"]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        assert_eq!(reloaded_at(t + RETENTION_MS), 2);
+        assert_eq!(reloaded_at(t + RETENTION_MS + BUCKET_MS), 0);
     }
 
     #[tokio::test]
